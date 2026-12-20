@@ -1,0 +1,330 @@
+import { spawn } from "node:child_process";
+import { existsSync, mkdirSync } from "node:fs";
+import { homedir } from "node:os";
+import { extname, join, resolve } from "node:path";
+import { chromium, type Page } from "playwright-core";
+import { logUsage, looksLikeLimit } from "./usage.js";
+
+// A dedicated, signed-in Chrome profile, exposed on a local debugging port.
+const CDP_URL = process.env.GEMINI_CDP_URL ?? "http://127.0.0.1:9222";
+// Optional: your own shortcut or script that starts Chrome with a debugging port. Overrides the built-in launch.
+const CHROME_LAUNCHER = process.env.GEMINI_CHROME_LAUNCHER;
+// Chrome refuses a debugging port on its default profile, so the built-in launch uses its own profile folder.
+const CHROME_PROFILE = process.env.GEMINI_CHROME_PROFILE ?? join(homedir(), ".gemini-images-mcp", "chrome-profile");
+const IMAGE_PAGE = "https://gemini.google.com/image";
+const PROMPT_BOX = { name: "Enter a prompt for Gemini" } as const;
+
+export const ASPECT_RATIOS = ["1:1", "9:16", "3:4", "4:3", "16:9"] as const;
+export type AspectRatio = (typeof ASPECT_RATIOS)[number];
+
+export interface GenerateOptions {
+  prompt: string;
+  outputDir: string;
+  filename?: string; // base name, no extension
+  aspectRatio?: AspectRatio;
+  timeoutMs?: number;
+}
+
+export interface GenerateResult {
+  files: string[];
+  chatUrl: string;
+  seconds: number;
+  notes: string[];
+  message?: string; // Gemini's text reply when it returned no image
+  usage?: string; // Gemini's own usage-limits summary, read after saving
+}
+
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+// Gemini sometimes redirects mid-load, which aborts the first navigation; retry a couple of times.
+async function gotoWithRetry(page: Page, url: string): Promise<void> {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      await page.goto(url, { waitUntil: "domcontentloaded" });
+      return;
+    } catch (err) {
+      if (attempt >= 3 || !/ERR_ABORTED|interrupted|frame was detached/i.test(String(err))) throw err;
+      await sleep(1500);
+    }
+  }
+}
+
+async function cdpReachable(): Promise<boolean> {
+  try {
+    const res = await fetch(`${CDP_URL}/json/version`, { signal: AbortSignal.timeout(2000) });
+    return res.ok;
+  } catch {
+    return false;
+  }
+}
+
+function findChrome(): string | undefined {
+  if (process.env.GEMINI_CHROME_PATH) return process.env.GEMINI_CHROME_PATH;
+  const candidates =
+    process.platform === "win32"
+      ? [process.env.PROGRAMFILES, process.env["PROGRAMFILES(X86)"], process.env.LOCALAPPDATA]
+          .filter(Boolean)
+          .map((dir) => join(dir!, "Google", "Chrome", "Application", "chrome.exe"))
+      : process.platform === "darwin"
+        ? ["/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"]
+        : ["/usr/bin/google-chrome", "/usr/bin/google-chrome-stable", "/usr/bin/chromium", "/usr/bin/chromium-browser"];
+  return candidates.find((p) => existsSync(p));
+}
+
+function launchChrome(): string {
+  const detached = { detached: true, stdio: "ignore" } as const;
+  if (CHROME_LAUNCHER) {
+    if (!existsSync(CHROME_LAUNCHER)) throw new Error(`GEMINI_CHROME_LAUNCHER points to ${CHROME_LAUNCHER}, which doesn't exist.`);
+    if (process.platform === "win32") spawn("explorer.exe", [CHROME_LAUNCHER], detached).unref();
+    else if (process.platform === "darwin") spawn("open", [CHROME_LAUNCHER], detached).unref();
+    else spawn(CHROME_LAUNCHER, [], detached).unref();
+    return CHROME_LAUNCHER;
+  }
+  const chrome = findChrome();
+  if (!chrome) {
+    throw new Error(
+      `Chrome isn't reachable at ${CDP_URL} and Google Chrome wasn't found. Set GEMINI_CHROME_PATH to the Chrome executable, or start Chrome yourself with --remote-debugging-port.`,
+    );
+  }
+  const port = new URL(CDP_URL).port || "9222";
+  mkdirSync(CHROME_PROFILE, { recursive: true });
+  spawn(
+    chrome,
+    [`--remote-debugging-port=${port}`, `--user-data-dir=${CHROME_PROFILE}`, "--no-first-run", "--no-default-browser-check", IMAGE_PAGE],
+    detached,
+  ).unref();
+  return chrome;
+}
+
+async function ensureChrome(): Promise<void> {
+  if (await cdpReachable()) return;
+  const launched = launchChrome();
+  for (let i = 0; i < 30; i++) {
+    await sleep(1000);
+    if (await cdpReachable()) return;
+  }
+  throw new Error(
+    `Launched ${launched} but nothing answered at ${CDP_URL} after 30s. Close any other Chrome using that port and try again.`,
+  );
+}
+
+function slug(text: string): string {
+  return (
+    text
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, "-")
+      .replace(/^-+|-+$/g, "")
+      .slice(0, 48) || "image"
+  );
+}
+
+function freePath(dir: string, base: string, ext: string): string {
+  let p = join(dir, base + ext);
+  for (let n = 2; existsSync(p); n++) p = join(dir, `${base}-${n}${ext}`);
+  return p;
+}
+
+// Returns null on success, or the reason it couldn't set the ratio.
+async function pickAspectRatio(page: Page, ratio: AspectRatio): Promise<string | null> {
+  // Appears a few seconds after the page loads; its accessible name doesn't match getByRole, so use the label directly.
+  const btn = page.locator('button[aria-label="Aspect ratio"]').first();
+  const item = page.locator(`[role="menuitemradio"][aria-label="${ratio}"]`).first();
+  for (let attempt = 1; attempt <= 2; attempt++) {
+    try {
+      await btn.waitFor({ state: "visible", timeout: 15_000 });
+      await btn.click({ timeout: 5000 });
+      await item.waitFor({ state: "visible", timeout: 5000 });
+      await item.click({ timeout: 5000 });
+      await page.waitForTimeout(300);
+      return null;
+    } catch (err) {
+      await page.keyboard.press("Escape").catch(() => {});
+      if (process.env.GEMINI_DEBUG_DIR) {
+        await page.screenshot({ path: join(process.env.GEMINI_DEBUG_DIR, `aspect-fail-${attempt}.png`) }).catch(() => {});
+        const info = await page
+          .locator('button[aria-label="Aspect ratio"]')
+          .evaluateAll((els) => els.map((e) => ({ vis: (e as HTMLElement).offsetParent !== null, r: e.getBoundingClientRect().toJSON() })))
+          .catch((e) => String(e));
+        console.error(`[aspect attempt ${attempt}]`, JSON.stringify(info), "visibilityState=", await page.evaluate(() => document.visibilityState));
+      }
+      if (attempt === 2) return (err instanceof Error ? err.message : String(err)).split("\n")[0];
+      await page.waitForTimeout(1500);
+    }
+  }
+  return "unknown";
+}
+
+// Waits until the newest reply is finished: images have loaded and no "Stop" button is showing.
+async function waitForReply(page: Page, timeoutMs: number): Promise<{ images: number; text: string }> {
+  const deadline = Date.now() + timeoutMs;
+  let stableFor = 0;
+  while (Date.now() < deadline) {
+    await sleep(1500);
+    const state = await page.evaluate(() => {
+      const replies = document.querySelectorAll("model-response");
+      const last = replies[replies.length - 1] as HTMLElement | undefined;
+      const busy = [...document.querySelectorAll("button")].some((b) =>
+        /^stop/i.test(b.getAttribute("aria-label") ?? ""),
+      );
+      if (!last) return { started: false, busy, images: 0, pending: 0, text: "" };
+      const gen = last.querySelectorAll("generated-image");
+      const loaded = last.querySelectorAll("generated-image img.loaded");
+      return {
+        started: true,
+        busy,
+        images: loaded.length,
+        pending: gen.length - loaded.length,
+        text: (last.innerText ?? "").replace(/^Gemini said\s*/i, "").trim(),
+      };
+    });
+    if (!state.started || state.busy || state.pending > 0) {
+      stableFor = 0;
+      continue;
+    }
+    // Finished replies stay unchanged; require two quiet polls in a row (about 3s).
+    stableFor++;
+    if (stableFor >= 2 && (state.images > 0 || state.text.length > 0)) {
+      return { images: state.images, text: state.text };
+    }
+  }
+  throw new Error(`Gemini didn't finish replying within ${Math.round(timeoutMs / 1000)}s.`);
+}
+
+async function downloadImage(page: Page, index: number, target: (ext: string) => string): Promise<string> {
+  const card = page.locator("model-response").last().locator("generated-image").nth(index);
+  await card.scrollIntoViewIfNeeded();
+  await card.hover();
+  await card.getByRole("button", { name: "More options", exact: true }).click();
+  const downloadPromise = page.waitForEvent("download", { timeout: 60_000 });
+  await page.getByRole("menuitem", { name: /^download/i }).click();
+  const download = await downloadPromise;
+  const ext = extname(download.suggestedFilename()) || ".png";
+  const path = target(ext);
+  await download.saveAs(path);
+  return path;
+}
+
+const USAGE_PAGE = "https://gemini.google.com/usage";
+
+// Reads Gemini's own "Usage limits" page (the real allowance, as % used and reset times).
+async function readUsagePage(page: Page): Promise<string> {
+  await gotoWithRetry(page, USAGE_PAGE);
+  await page.getByText(/% used/).first().waitFor({ timeout: 20_000 });
+  const text = await page.evaluate(() => (document.querySelector("main") ?? document.body).innerText);
+  const start = text.search(/Current usage/i);
+  const block = (start >= 0 ? text.slice(start) : text)
+    .split("\n")
+    .map((l) => l.trim())
+    .filter((l) => l && l !== "info")
+    .filter((l) => !/upgrade|get \d+x more|\/month|^learn more$/i.test(l));
+  const updated = text.match(/Updated [^\n]+/i)?.[0];
+  return [block.join(" · "), updated].filter(Boolean).join(" (") + (updated ? ")" : "");
+}
+
+export async function geminiUsage(): Promise<string> {
+  const job = queue.then(async () => {
+    await ensureChrome();
+    const browser = await chromium.connectOverCDP(CDP_URL);
+    const page = await (browser.contexts()[0] ?? (await browser.newContext())).newPage();
+    try {
+      return await readUsagePage(page);
+    } finally {
+      await page.close().catch(() => {});
+      await browser.close().catch(() => {});
+    }
+  });
+  queue = job.catch(() => {});
+  return job;
+}
+
+async function run(opts: GenerateOptions): Promise<GenerateResult> {
+  const started = Date.now();
+  const notes: string[] = [];
+  const outputDir = resolve(opts.outputDir);
+  mkdirSync(outputDir, { recursive: true });
+
+  await ensureChrome();
+  const browser = await chromium.connectOverCDP(CDP_URL);
+  const context = browser.contexts()[0] ?? (await browser.newContext());
+  const page = await context.newPage();
+  try {
+    await gotoWithRetry(page, IMAGE_PAGE);
+    const box = page.getByRole("textbox", PROMPT_BOX);
+    try {
+      await box.waitFor({ state: "visible", timeout: 30_000 });
+    } catch {
+      if (/accounts\.google\.com/.test(page.url())) {
+        throw new Error("The automation Chrome window isn't signed in to Google. Sign in to your Gemini account in that window, then retry.");
+      }
+      throw new Error(`Gemini's prompt box didn't appear (page: ${page.url()}). The page layout may have changed.`);
+    }
+
+    let prompt = opts.prompt.trim();
+    // The prompt bar stays collapsed (no Aspect ratio / Format row) until the box has focus.
+    await box.click();
+    if (opts.aspectRatio) {
+      const failure = await pickAspectRatio(page, opts.aspectRatio);
+      if (failure) {
+        prompt += `\n\nAspect ratio: ${opts.aspectRatio}.`;
+        notes.push(`Couldn't set the aspect ratio control (${failure}); asked for ${opts.aspectRatio} in the prompt instead.`);
+      }
+    }
+
+    await box.click();
+    await box.fill(prompt);
+    await page.keyboard.press("Enter");
+
+    const reply = await waitForReply(page, opts.timeoutMs ?? 180_000);
+    const chatUrl = page.url();
+
+    if (reply.images === 0) {
+      const limitHit = looksLikeLimit(reply.text);
+      logUsage({
+        ts: new Date().toISOString(), prompt: opts.prompt, outputDir, images: 0, ok: false,
+        seconds: (Date.now() - started) / 1000, chatUrl, message: reply.text.slice(0, 1000), limitHit,
+        error: limitHit ? "limit" : "no image returned",
+      });
+      return {
+        files: [], chatUrl, seconds: (Date.now() - started) / 1000,
+        notes: [...notes, limitHit ? "Gemini's reply looks like a usage limit." : "Gemini replied without an image."],
+        message: reply.text,
+      };
+    }
+
+    const base = opts.filename ? opts.filename.replace(/\.[a-z0-9]+$/i, "") : slug(opts.prompt);
+    const files: string[] = [];
+    for (let i = 0; i < reply.images; i++) {
+      const name = reply.images > 1 ? `${base}-${i + 1}` : base;
+      files.push(await downloadImage(page, i, (ext) => freePath(outputDir, name, ext)));
+    }
+
+    const seconds = (Date.now() - started) / 1000;
+    logUsage({ ts: new Date().toISOString(), prompt: opts.prompt, outputDir, images: files.length, ok: true, seconds, chatUrl });
+    let usage: string | undefined;
+    try {
+      usage = await readUsagePage(page);
+    } catch {
+      notes.push("Couldn't read Gemini's usage page this time.");
+    }
+    return { files, chatUrl, seconds, notes, usage };
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    logUsage({
+      ts: new Date().toISOString(), prompt: opts.prompt, outputDir, images: 0, ok: false,
+      seconds: (Date.now() - started) / 1000, chatUrl: page.url(), error: message,
+    });
+    throw err;
+  } finally {
+    await page.close().catch(() => {});
+    // Disconnects only; the user's Chrome and its other tabs stay open.
+    await browser.close().catch(() => {});
+  }
+}
+
+// One generation at a time: parallel prompts would fight over the same browser and look less human.
+let queue: Promise<unknown> = Promise.resolve();
+export function generateImage(opts: GenerateOptions): Promise<GenerateResult> {
+  const job = queue.then(() => run(opts));
+  queue = job.catch(() => {});
+  return job;
+}
