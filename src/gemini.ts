@@ -22,6 +22,7 @@ export interface GenerateOptions {
   outputDir: string;
   filename?: string; // base name, no extension
   aspectRatio?: AspectRatio;
+  newChat?: boolean; // start a fresh chat instead of continuing this session's one
   timeoutMs?: number;
 }
 
@@ -32,6 +33,24 @@ export interface GenerateResult {
   notes: string[];
   message?: string; // Gemini's text reply when it returned no image
   usage?: string; // Gemini's own usage-limits summary, read after saving
+}
+
+const DEFAULT_TIMEOUT_MS = 300_000;
+const CHAT_URL = /^https:\/\/gemini\.google\.com\/(u\/\d+\/)?app\/[0-9a-f]+/;
+// The chat every prompt goes into. It lives as long as this process, so each client session gets its own.
+// GEMINI_CHAT_URL continues an existing chat, for example after a restart.
+let sessionChat: string | undefined = process.env.GEMINI_CHAT_URL;
+// Long chats, and chats where Gemini keeps saying it is overloaded, tend to go on failing. Start over then.
+const limit = (value: string | undefined, fallback: number) => (Number(value) >= 1 ? Number(value) : fallback);
+const CHAT_MAX_PROMPTS = limit(process.env.GEMINI_CHAT_MAX_PROMPTS, 8);
+const CHAT_MAX_FAILURES = limit(process.env.GEMINI_CHAT_MAX_FAILURES, 2);
+let chatPrompts = 0;
+let chatFailures = 0; // in a row
+
+function leaveChat(): void {
+  sessionChat = undefined;
+  chatPrompts = 0;
+  chatFailures = 0;
 }
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -155,14 +174,15 @@ async function pickAspectRatio(page: Page, ratio: AspectRatio): Promise<string |
 }
 
 // Waits until the newest reply is finished: images have loaded and no "Stop" button is showing.
-async function waitForReply(page: Page, timeoutMs: number): Promise<{ images: number; text: string }> {
+// `earlier` is how many replies the chat had before the prompt was sent; those don't count.
+async function waitForReply(page: Page, timeoutMs: number, earlier: number): Promise<{ images: number; text: string }> {
   const deadline = Date.now() + timeoutMs;
   let stableFor = 0;
   while (Date.now() < deadline) {
     await sleep(1500);
-    const state = await page.evaluate(() => {
+    const state = await page.evaluate((earlier) => {
       const replies = document.querySelectorAll("model-response");
-      const last = replies[replies.length - 1] as HTMLElement | undefined;
+      const last = replies.length > earlier ? (replies[replies.length - 1] as HTMLElement) : undefined;
       const busy = [...document.querySelectorAll("button")].some((b) =>
         /^stop/i.test(b.getAttribute("aria-label") ?? ""),
       );
@@ -176,7 +196,7 @@ async function waitForReply(page: Page, timeoutMs: number): Promise<{ images: nu
         pending: gen.length - loaded.length,
         text: (last.innerText ?? "").replace(/^Gemini said\s*/i, "").trim(),
       };
-    });
+    }, earlier);
     if (!state.started || state.busy || state.pending > 0) {
       stableFor = 0;
       continue;
@@ -188,6 +208,31 @@ async function waitForReply(page: Page, timeoutMs: number): Promise<{ images: nu
     }
   }
   throw new Error(`Gemini didn't finish replying within ${Math.round(timeoutMs / 1000)}s.`);
+}
+
+// Opens this session's chat and waits until its history has loaded and any earlier reply is finished.
+// Returns how many replies it holds, or null if the chat can't be used any more.
+async function openSessionChat(page: Page, url: string, timeoutMs: number): Promise<number | null> {
+  await gotoWithRetry(page, url);
+  try {
+    await page.locator("model-response").first().waitFor({ timeout: 30_000 });
+  } catch {
+    return null;
+  }
+  const deadline = Date.now() + timeoutMs;
+  let count = -1;
+  let stableFor = 0;
+  while (Date.now() < deadline) {
+    await sleep(1000);
+    const state = await page.evaluate(() => ({
+      count: document.querySelectorAll("model-response").length,
+      busy: [...document.querySelectorAll("button")].some((b) => /^stop/i.test(b.getAttribute("aria-label") ?? "")),
+    }));
+    stableFor = !state.busy && state.count === count ? stableFor + 1 : 0;
+    count = state.count;
+    if (stableFor >= 2) return count;
+  }
+  return null;
 }
 
 async function downloadImage(page: Page, index: number, target: (ext: string) => string): Promise<string> {
@@ -248,7 +293,27 @@ async function run(opts: GenerateOptions): Promise<GenerateResult> {
   const context = browser.contexts()[0] ?? (await browser.newContext());
   const page = await context.newPage();
   try {
-    await gotoWithRetry(page, IMAGE_PAGE);
+    const timeoutMs = opts.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+    if (opts.newChat) leaveChat();
+    if (sessionChat && (chatPrompts >= CHAT_MAX_PROMPTS || chatFailures >= CHAT_MAX_FAILURES)) {
+      notes.push(`Started a new chat: the last one had ${chatPrompts} prompts and ${chatFailures} failures in a row.`);
+      leaveChat();
+    }
+    let earlier = 0;
+    if (sessionChat) {
+      const count = await openSessionChat(page, sessionChat, timeoutMs);
+      if (count === null) {
+        notes.push("This session's chat couldn't be opened, so a new one was started.");
+        leaveChat();
+      } else if (count >= CHAT_MAX_PROMPTS) {
+        // Only for a chat this process didn't start (GEMINI_CHAT_URL).
+        notes.push(`Started a new chat: the last one already had ${count} replies.`);
+        leaveChat();
+      } else {
+        earlier = count;
+      }
+    }
+    if (!sessionChat) await gotoWithRetry(page, IMAGE_PAGE);
     const box = page.getByRole("textbox", PROMPT_BOX);
     try {
       await box.waitFor({ state: "visible", timeout: 30_000 });
@@ -262,7 +327,10 @@ async function run(opts: GenerateOptions): Promise<GenerateResult> {
     let prompt = opts.prompt.trim();
     // The prompt bar stays collapsed (no Aspect ratio / Format row) until the box has focus.
     await box.click();
-    if (opts.aspectRatio) {
+    if (opts.aspectRatio && sessionChat) {
+      // An ongoing chat has no aspect ratio control.
+      prompt += `\n\nAspect ratio: ${opts.aspectRatio}.`;
+    } else if (opts.aspectRatio) {
       const failure = await pickAspectRatio(page, opts.aspectRatio);
       if (failure) {
         prompt += `\n\nAspect ratio: ${opts.aspectRatio}.`;
@@ -273,9 +341,12 @@ async function run(opts: GenerateOptions): Promise<GenerateResult> {
     await box.click();
     await box.fill(prompt);
     await page.keyboard.press("Enter");
+    chatPrompts++;
+    chatFailures++; // cleared again once there is a picture
 
-    const reply = await waitForReply(page, opts.timeoutMs ?? 180_000);
+    const reply = await waitForReply(page, timeoutMs, earlier);
     const chatUrl = page.url();
+    if (CHAT_URL.test(chatUrl)) sessionChat = chatUrl;
 
     if (reply.images === 0) {
       const limitHit = looksLikeLimit(reply.text);
@@ -291,6 +362,7 @@ async function run(opts: GenerateOptions): Promise<GenerateResult> {
       };
     }
 
+    chatFailures = 0;
     const base = opts.filename ? opts.filename.replace(/\.[a-z0-9]+$/i, "") : slug(opts.prompt);
     const files: string[] = [];
     for (let i = 0; i < reply.images; i++) {
@@ -315,6 +387,9 @@ async function run(opts: GenerateOptions): Promise<GenerateResult> {
     });
     throw err;
   } finally {
+    // Also after a failure or timeout: the chat exists as soon as the prompt was sent.
+    const chat = page.url().match(CHAT_URL);
+    if (chat) sessionChat = chat[0];
     await page.close().catch(() => {});
     // Disconnects only; the user's Chrome and its other tabs stay open.
     await browser.close().catch(() => {});

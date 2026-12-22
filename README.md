@@ -17,7 +17,7 @@ Claude Code ──MCP──▶ gemini-images-mcp ──CDP (port 9222)──▶ 
                                                               └─ gemini.google.com/image
 ```
 
-For each request the server opens a new tab in a dedicated Chrome profile and starts a fresh Gemini chat on the Images page. It sets the aspect ratio, sends the prompt, waits for the image, then downloads it into the folder you asked for. Your other tabs are left alone.
+For each request the server opens a new tab in a dedicated Chrome profile and continues one Gemini chat, which it starts on the Images page the first time. Each Claude session gets its own chat, and a new one starts after 8 prompts or 2 failures in a row. It sets the aspect ratio, sends the prompt, waits for the image, then downloads it into the folder you asked for. Your other tabs are left alone.
 
 ## Requirements
 
@@ -73,12 +73,13 @@ npm run try -- "a pixel art treasure chest, plain white background" ./out 1:1
 
 | Parameter | Required | Description |
 |---|---|---|
-| `prompt` | yes | The full image prompt. Every call is a new chat, so include everything the image needs. |
+| `prompt` | yes | The full image prompt. Calls in one session share a chat, but include everything the image needs. |
 | `output_dir` | yes | Absolute folder to save into. Created if it doesn't exist. |
 | `filename` | no | Base name without extension. Defaults to a slug of the prompt. Never overwrites: it adds `-2`, `-3`, … |
 | `aspect_ratio` | no | `1:1`, `9:16`, `3:4`, `4:3` or `16:9`. If left out, Gemini chooses (usually 1:1). |
+| `new_chat` | no | `true` starts a new chat, which later calls then continue. Use it for unrelated work. |
 
-A call takes about 15–60 seconds. It returns the saved file paths, a link to the Gemini chat, and your current usage. If Gemini replies with text instead of an image (a refusal, or a limit message), the call returns that text as an error.
+A call takes about 15–180 seconds; the server waits up to 5 minutes. It returns the saved file paths, a link to the Gemini chat, and your current usage. If Gemini replies with text instead of an image (a refusal, or a limit message), the call returns that text as an error.
 
 ### `image_usage`
 
@@ -102,6 +103,9 @@ Set these as environment variables in your MCP config (`"env": { … }`) or with
 | `GEMINI_CHROME_PATH` | auto-detected | Path to the Chrome executable, if it isn't found automatically. |
 | `GEMINI_CHROME_PROFILE` | `~/.gemini-images-mcp/chrome-profile` | Profile folder used when the server starts Chrome itself. |
 | `GEMINI_CHROME_LAUNCHER` | none | Your own shortcut or script that starts Chrome with a debugging port. Used instead of the built-in launch. |
+| `GEMINI_CHAT_URL` | none | Continue this Gemini chat instead of starting a new one. |
+| `GEMINI_CHAT_MAX_PROMPTS` | `8` | Prompts per chat before a new one starts. |
+| `GEMINI_CHAT_MAX_FAILURES` | `2` | Failures in a row before a new chat starts. |
 | `GEMINI_IMAGES_DATA` | `<repo>/data` | Folder for the usage log (`usage.jsonl`). |
 | `GEMINI_DEBUG_DIR` | none | If set, saves screenshots here when the aspect-ratio control can't be found. |
 
@@ -147,7 +151,6 @@ Source layout:
 
 - Reference images: upload local files for consistent characters and sprites
 - The *Format* option next to *Aspect ratio*
-- Follow-up edits in the same chat ("now make it blue") via an opt-in `chat_url` parameter
 - A warning or stop when weekly usage passes a threshold
 
 ## License
