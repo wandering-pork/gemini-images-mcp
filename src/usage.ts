@@ -22,8 +22,17 @@ export interface UsageEntry {
 
 const LIMIT_RE = /\b(limit|quota)\b|reached|try again (later|tomorrow)|come back (later|tomorrow)|can't (create|generate) (more|any more)/i;
 
+// Gemini was only busy or tripped over itself: the same prompt usually works when it is sent again.
+// "Tool-call limit for this turn" belongs here too. It isn't the user's allowance.
+const BUSY_RE =
+  /overloaded|high load|temporar(y|ily) (unavailab|error)|tool[- ]calls?\b|image generation tool|encounter(ed|ing) an error|hard time fulfilling/i;
+
+export function looksBusy(text: string | undefined): boolean {
+  return !!text && BUSY_RE.test(text);
+}
+
 export function looksLikeLimit(text: string | undefined): boolean {
-  return !!text && LIMIT_RE.test(text);
+  return !!text && !looksBusy(text) && LIMIT_RE.test(text);
 }
 
 export function logUsage(entry: UsageEntry): void {

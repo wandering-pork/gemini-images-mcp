@@ -13,7 +13,7 @@ server.registerTool(
     title: "Generate image with Gemini",
     description:
       "Generates an image with Nano Banana in the user's own Gemini account (gemini.google.com, using their subscription allowance, no API cost) and saves the full-size file(s) into output_dir. " +
-      "Calls in one session continue the same Gemini chat; a new one starts by itself after 8 prompts or 2 failures in a row. Still put everything the image needs into the prompt; set new_chat only for unrelated work, or when earlier images leak into new ones. Takes about 15–180 seconds, up to 5 minutes when Gemini is busy. " +
+      "Calls in one session continue the same Gemini chat; a new one starts by itself after 8 prompts or 2 failures in a row. Still put everything the image needs into the prompt; set new_chat only for unrelated work, or when earlier images leak into new ones. Takes about 15–180 seconds. When Gemini says it is busy, the prompt is sent again by itself (3 tries at most), so a call can take up to 10 minutes. " +
       "Pick output_dir from the current project's conventions (e.g. its assets or images folder) and pass it as an absolute path.",
     inputSchema: {
       prompt: z.string().min(1).describe("Full image prompt. Make it complete on its own; the chat also remembers this session's earlier images."),

@@ -2,8 +2,8 @@ import { spawn } from "node:child_process";
 import { existsSync, mkdirSync } from "node:fs";
 import { homedir } from "node:os";
 import { extname, join, resolve } from "node:path";
-import { chromium, type Page } from "playwright-core";
-import { logUsage, looksLikeLimit } from "./usage.js";
+import { chromium, type Locator, type Page } from "playwright-core";
+import { logUsage, looksBusy, looksLikeLimit } from "./usage.js";
 
 // A dedicated, signed-in Chrome profile, exposed on a local debugging port.
 const CDP_URL = process.env.GEMINI_CDP_URL ?? "http://127.0.0.1:9222";
@@ -32,10 +32,14 @@ export interface GenerateResult {
   seconds: number;
   notes: string[];
   message?: string; // Gemini's text reply when it returned no image
+  busy?: boolean; // that reply means "send it again", not a refusal or a limit
   usage?: string; // Gemini's own usage-limits summary, read after saving
 }
 
 const DEFAULT_TIMEOUT_MS = 300_000;
+// When Gemini is only busy, the prompt is sent again. No new try starts once a call has taken this long.
+const MAX_TRIES = 3;
+const RETRY_WINDOW_MS = 240_000;
 const CHAT_URL = /^https:\/\/gemini\.google\.com\/(u\/\d+\/)?app\/[0-9a-f]+/;
 // The chat every prompt goes into. It lives as long as this process, so each client session gets its own.
 // GEMINI_CHAT_URL continues an existing chat, for example after a restart.
@@ -173,6 +177,24 @@ async function pickAspectRatio(page: Page, ratio: AspectRatio): Promise<string |
   return "unknown";
 }
 
+// Sends what is in the prompt box. An empty box is the proof that it went: sometimes Enter does nothing.
+async function sendPrompt(page: Page, box: Locator): Promise<void> {
+  const sent = async () => {
+    for (let i = 0; i < 10; i++) {
+      await sleep(500);
+      if ((await box.innerText()).trim() === "") return true;
+    }
+    return false;
+  };
+  await page.keyboard.press("Enter");
+  if (await sent()) return;
+  await page.getByRole("button", { name: /^send/i }).first().click({ timeout: 5000 }).catch(() => {});
+  if (await sent()) return;
+  throw new Error("The prompt stayed in Gemini's prompt box and wasn't sent. The page layout may have changed.");
+}
+
+class ReplyTimeout extends Error {}
+
 // Waits until the newest reply is finished: images have loaded and no "Stop" button is showing.
 // `earlier` is how many replies the chat had before the prompt was sent; those don't count.
 async function waitForReply(page: Page, timeoutMs: number, earlier: number): Promise<{ images: number; text: string }> {
@@ -187,8 +209,11 @@ async function waitForReply(page: Page, timeoutMs: number, earlier: number): Pro
         /^stop/i.test(b.getAttribute("aria-label") ?? ""),
       );
       if (!last) return { started: false, busy, images: 0, pending: 0, text: "" };
-      const gen = last.querySelectorAll("generated-image");
-      const loaded = last.querySelectorAll("generated-image img.loaded");
+      // Look at the picture itself: its class names change with Gemini's layout.
+      const gen = [...last.querySelectorAll("generated-image")];
+      const loaded = gen.filter((card) =>
+        [...card.querySelectorAll("img")].some((img) => img.complete && img.naturalWidth > 200),
+      );
       return {
         started: true,
         busy,
@@ -207,7 +232,7 @@ async function waitForReply(page: Page, timeoutMs: number, earlier: number): Pro
       return { images: state.images, text: state.text };
     }
   }
-  throw new Error(`Gemini didn't finish replying within ${Math.round(timeoutMs / 1000)}s.`);
+  throw new ReplyTimeout(`Gemini didn't finish replying within ${Math.round(timeoutMs / 1000)}s.`);
 }
 
 // Opens this session's chat and waits until its history has loaded and any earlier reply is finished.
@@ -239,9 +264,18 @@ async function downloadImage(page: Page, index: number, target: (ext: string) =>
   const card = page.locator("model-response").last().locator("generated-image").nth(index);
   await card.scrollIntoViewIfNeeded();
   await card.hover();
-  await card.getByRole("button", { name: "More options", exact: true }).click();
   const downloadPromise = page.waitForEvent("download", { timeout: 60_000 });
-  await page.getByRole("menuitem", { name: /^download/i }).click();
+  downloadPromise.catch(() => {}); // no unhandled rejection if a click below fails first
+  // Depending on the layout, the button is on the picture or in its menu. Both appear a moment after the picture.
+  const direct = card.locator('button[aria-label^="Download"]').first();
+  const menu = card.getByRole("button", { name: "More options", exact: true }).first();
+  await direct.or(menu).first().waitFor({ timeout: 30_000 });
+  if (await direct.isVisible()) {
+    await direct.click();
+  } else {
+    await menu.click();
+    await page.getByRole("menuitem", { name: /^download/i }).first().click();
+  }
   const download = await downloadPromise;
   const ext = extname(download.suggestedFilename()) || ".png";
   const path = target(ext);
@@ -292,6 +326,7 @@ async function run(opts: GenerateOptions): Promise<GenerateResult> {
   const browser = await chromium.connectOverCDP(CDP_URL);
   const context = browser.contexts()[0] ?? (await browser.newContext());
   const page = await context.newPage();
+  let stuck = false;
   try {
     const timeoutMs = opts.timeoutMs ?? DEFAULT_TIMEOUT_MS;
     if (opts.newChat) leaveChat();
@@ -340,7 +375,7 @@ async function run(opts: GenerateOptions): Promise<GenerateResult> {
 
     await box.click();
     await box.fill(prompt);
-    await page.keyboard.press("Enter");
+    await sendPrompt(page, box);
     chatPrompts++;
     chatFailures++; // cleared again once there is a picture
 
@@ -349,16 +384,18 @@ async function run(opts: GenerateOptions): Promise<GenerateResult> {
     if (CHAT_URL.test(chatUrl)) sessionChat = chatUrl;
 
     if (reply.images === 0) {
+      const busy = looksBusy(reply.text);
       const limitHit = looksLikeLimit(reply.text);
       logUsage({
         ts: new Date().toISOString(), prompt: opts.prompt, outputDir, images: 0, ok: false,
         seconds: (Date.now() - started) / 1000, chatUrl, message: reply.text.slice(0, 1000), limitHit,
-        error: limitHit ? "limit" : "no image returned",
+        error: limitHit ? "limit" : busy ? "busy" : "no image returned",
       });
       return {
         files: [], chatUrl, seconds: (Date.now() - started) / 1000,
         notes: [...notes, limitHit ? "Gemini's reply looks like a usage limit." : "Gemini replied without an image."],
         message: reply.text,
+        busy,
       };
     }
 
@@ -380,6 +417,7 @@ async function run(opts: GenerateOptions): Promise<GenerateResult> {
     }
     return { files, chatUrl, seconds, notes, usage };
   } catch (err) {
+    stuck = err instanceof ReplyTimeout;
     const message = err instanceof Error ? err.message : String(err);
     logUsage({
       ts: new Date().toISOString(), prompt: opts.prompt, outputDir, images: 0, ok: false,
@@ -390,16 +428,32 @@ async function run(opts: GenerateOptions): Promise<GenerateResult> {
     // Also after a failure or timeout: the chat exists as soon as the prompt was sent.
     const chat = page.url().match(CHAT_URL);
     if (chat) sessionChat = chat[0];
+    // A reply that never ends blocks its chat for good, so the next prompt gets a new one.
+    if (stuck) leaveChat();
     await page.close().catch(() => {});
     // Disconnects only; the user's Chrome and its other tabs stay open.
     await browser.close().catch(() => {});
   }
 }
 
+async function runWithRetries(opts: GenerateOptions): Promise<GenerateResult> {
+  const started = Date.now();
+  for (let attempt = 1; ; attempt++) {
+    const result = await run(attempt === 1 ? opts : { ...opts, newChat: false });
+    const elapsed = Date.now() - started;
+    if (!result.busy || attempt >= MAX_TRIES || elapsed > RETRY_WINDOW_MS) {
+      if (attempt > 1) result.notes.unshift(`Gemini was busy, so the prompt was sent ${attempt} times.`);
+      return { ...result, seconds: elapsed / 1000 };
+    }
+    // An overloaded service needs a moment. The other hiccups are gone with the next message.
+    await sleep(/overloaded|high load|unavailab/i.test(result.message ?? "") ? 45_000 : 3000);
+  }
+}
+
 // One generation at a time: parallel prompts would fight over the same browser and look less human.
 let queue: Promise<unknown> = Promise.resolve();
 export function generateImage(opts: GenerateOptions): Promise<GenerateResult> {
-  const job = queue.then(() => run(opts));
+  const job = queue.then(() => runWithRetries(opts));
   queue = job.catch(() => {});
   return job;
 }

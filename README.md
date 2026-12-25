@@ -79,7 +79,7 @@ npm run try -- "a pixel art treasure chest, plain white background" ./out 1:1
 | `aspect_ratio` | no | `1:1`, `9:16`, `3:4`, `4:3` or `16:9`. If left out, Gemini chooses (usually 1:1). |
 | `new_chat` | no | `true` starts a new chat, which later calls then continue. Use it for unrelated work. |
 
-A call takes about 15–180 seconds; the server waits up to 5 minutes. It returns the saved file paths, a link to the Gemini chat, and your current usage. If Gemini replies with text instead of an image (a refusal, or a limit message), the call returns that text as an error.
+A call takes about 15–180 seconds; the server waits up to 5 minutes for a reply. When Gemini answers that it is overloaded or hit an error, the server sends the prompt again, 3 tries at most, so a call can take up to 10 minutes. It returns the saved file paths, a link to the Gemini chat, and your current usage. If Gemini replies with text instead of an image (a refusal, or a limit message), the call returns that text as an error.
 
 ### `image_usage`
 
@@ -119,6 +119,8 @@ If Chrome is already running with `--remote-debugging-port=9222` (started by you
 | *Isn't signed in to Google* | Sign in to Gemini in the Chrome window the server opened, then retry. |
 | *Gemini's prompt box didn't appear* | Google probably changed the page. See [When Gemini changes its page](#when-gemini-changes-its-page). |
 | *Couldn't set the aspect ratio control* | The image is still made, with the ratio requested in the prompt text instead. Set `GEMINI_DEBUG_DIR` to capture a screenshot. |
+| *Gemini didn't finish replying within 300s* | That chat is stuck. Try again: the next call starts a new one. |
+| *The prompt stayed in Gemini's prompt box* | Google probably changed the page. See [When Gemini changes its page](#when-gemini-changes-its-page). |
 | Gemini replies with text, not an image | Usually a content refusal or a usage limit. Run `image_usage` to check. |
 | Chrome window in the background | Leave it open but not minimised. Gemini may hold back some controls in a hidden tab. |
 
@@ -128,7 +130,9 @@ The automation relies on a handful of labels and elements, all in `src/gemini.ts
 
 - the textbox named **"Enter a prompt for Gemini"** (the prompt bar stays collapsed until it is clicked)
 - `button[aria-label="Aspect ratio"]` → `[role=menuitemradio][aria-label="16:9"]`
-- the last `model-response` → `generated-image` → **"More options"** → **"Download"**
+- the prompt box, which is empty once the prompt is sent, and the **"Send message"** button if Enter does nothing
+- a button whose label starts with **"Stop"** while Gemini is still replying
+- the last `model-response` → `generated-image` → a **"Download"** button, or **"More options"** → **"Download"**
 - the text **"% used"** on gemini.google.com/usage
 
 These labels are English. If your Google account uses another language, the selectors may need adjusting. Pull requests that make them more robust are welcome.
